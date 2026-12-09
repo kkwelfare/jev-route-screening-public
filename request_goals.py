@@ -6,6 +6,7 @@ messages are retained as source candidates; callers bind by source ID only.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import uuid
@@ -14,10 +15,24 @@ from typing import Any, Mapping
 
 MAX_GOAL_BYTES = 8192
 _LOCK = threading.RLock()
+_LOG = logging.getLogger(__name__)
 
 
 class GoalError(ValueError):
     pass
+
+
+def _salvage_trailing_record(line: str) -> dict[str, Any] | None:
+    """Return the first complete JSON object that runs to the end of a torn line."""
+    start = line.find('{"', 1)
+    while start != -1:
+        try:
+            row = json.loads(line[start:])
+        except json.JSONDecodeError:
+            start = line.find('{"', start + 1)
+            continue
+        return row if isinstance(row, dict) else None
+    return None
 
 
 def _identity(value: Mapping[str, Any]) -> dict[str, str]:
@@ -39,11 +54,20 @@ class RequestGoalStore:
         if not self.path.exists():
             return []
         rows = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
+        for lineno, line in enumerate(self.path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if not line.strip():
+                continue
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise GoalError("goal event log contains invalid JSON") from exc
+            except json.JSONDecodeError:
+                # One torn append (e.g. an interrupted write) must not disable the whole
+                # store. The next append lands on the same line, so keep a complete
+                # trailing record when there is one and drop only the torn prefix.
+                row = _salvage_trailing_record(line)
+                _LOG.warning("goal event log %s: invalid JSON at line %d (%s)", self.path, lineno,
+                             "kept trailing record" if row is not None else "skipped")
+                if row is None:
+                    continue
             if isinstance(row, dict):
                 if row.get("kind") == "initial_goal_confirmation":
                     offer_state = row.get("offer_state")

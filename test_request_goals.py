@@ -31,6 +31,18 @@ class RequestGoalTests(unittest.TestCase):
         self.assertEqual(store._rows(), projected)
         self.assertTrue(all(row.get("kind") == "source" for row in projected))
 
+    def test_torn_line_is_skipped_not_fatal(self):
+        # A torn append glued to the next record must not disable the whole store.
+        with self.store.path.open("a", encoding="utf-8") as handle:
+            handle.write('{"identity": {"platform": "discord", "messa')
+        later = self.store.record_host_source(
+            user_message="later request", session_id="s2", turn_id="t2",
+            sender_id="u1", platform="discord")
+        with self.assertLogs("request_goals", level="WARNING"):
+            reloaded = RequestGoalStore(self.store.path)
+            self.assertEqual(reloaded.get(self.root["root_id"])["root_id"], self.root["root_id"])
+            self.assertIn(later, {row.get("source_id") for row in reloaded._rows()})
+
     def test_confirmation_is_one_append_and_projects_after_append_crash(self):
         source = self.store.record_host_source(
             user_message="Can you help me think through a project?", session_id="confirm-session",
