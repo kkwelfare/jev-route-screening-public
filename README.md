@@ -24,7 +24,7 @@ Use the actual current task/run identifiers and observed facts; the plugin does 
 License: [MIT](LICENSE).
 
 
-This repository contains the public source candidate for the Jev route-screening Hermes plugin. It includes the selected bridge/router implementation, the plugin manifest (version 0.4.1), and bounded offline tests. It is intentionally experimental; this candidate patch creates no tag or release and does not configure an installed Hermes runtime. The repository is licensed under the MIT License; production use remains a separate decision.
+This repository contains the public source candidate for the Jev route-screening Hermes plugin. It includes the selected bridge/router implementation, the plugin manifest (version 0.6.1), and bounded offline tests. It is intentionally experimental; this candidate patch creates no tag or release and does not configure an installed Hermes runtime. The repository is licensed under the MIT License; production use remains a separate decision.
 
 ## Request-scoped upper objectives
 
@@ -50,7 +50,7 @@ The plugin adds a Jev checkpoint bridge for two bounded paths:
 
 - Worker checkpoints: the producer hook records a projection of worker progress and evidence references without persisting raw tool content.
 - Targeted Hermes reading: the default consumer can request an advisory route for the smallest `hermes-agent` reference bundle and attach that advisory to an exact `skill_view` result.
-- Workload split signal: the default consumer gets `jev_workload_split`, an advisory check to call before creating a Kanban card or delegating a subtask. When the request states more than 3 explicit targets, a local rule answers `recommend_split` without calling Jev; a stated count of 3 or fewer answers `proceed` by the same rule. Otherwise Jev answers three Noul questions about size (more than ten items to handle, longer than the stated runtime limit, divisible into independently acceptable parts); code maps them with 0.7/0.3 thresholds to `recommend_split`, `consider_runtime`, or `proceed`. The same request carries two Noul questions about difficulty (several sources must be weighed against each other to reach one conclusion; numbers must be calculated or estimated). When the work is not clearly divisible and either answer is a clear yes, the result adds `model_signal: consider_stronger_model`; otherwise `none`, or `not_judged` when Jev was not asked, failed, or returned only the size answers. The model signal is advisory: the tool never selects or changes a model, and the caller decides whether to pin one. Provider failure, malformed answers, and unsettled answers return `proceed`; the tool never blocks creation. Each call appends a metadata row (signal, counts, label, summary hash — not the summary text) to `workload-split.jsonl` under the bridge directory for later outcome comparison.
+- Workload split signal: the default consumer gets `jev_workload_split`, an advisory check to call before creating a Kanban card or delegating a subtask. When the request states more than 3 explicit targets, a local rule answers `recommend_split` without calling Jev; a stated count of 3 or fewer fixes the split signal to `proceed` but still asks Jev for the model signal. Otherwise Jev answers three Noul questions about size (more than ten items to handle, longer than the stated runtime limit, divisible into independently acceptable parts); code maps them with 0.7/0.3 thresholds to `recommend_split`, `consider_runtime`, or `proceed`. The same request carries two Noul questions about difficulty (several sources must be weighed against each other to reach one conclusion; numbers must be calculated or estimated). When the work is not clearly divisible and either answer is a clear yes, the result adds `model_signal: consider_stronger_model`; otherwise `none`, or `not_judged` when Jev was not asked, failed, or returned only the size answers. The model signal is advisory: the tool never selects or changes a model, and the caller decides whether to pin one. Provider failure, malformed answers, and unsettled answers return `proceed`; the tool never blocks creation. Each call appends a metadata row (signal, counts, label, summary hash — not the summary text) to `workload-split.jsonl` under the bridge directory for later outcome comparison.
 - Optional task-input staging: when explicitly enabled for the default consumer, a distinct tool creates a Kanban task blocked, binds `provenance.task_id` to the generated ID, persists and reads back the versioned marker, then unblocks it. This transports input only; Jev remains advisory and the tool does not change normal task creation.
 
 The route labels and reference manifest are local allowlisted values. A Jev response cannot execute a tool, select an arbitrary file, change permissions, mutate skills/configuration, or replace the host's worker/skill authority.
@@ -128,8 +128,10 @@ For a producer worker profile, use `role: producer` and include that profile in 
 
 The manifest declares the host-facing tools and hooks:
 
-- Tools: `jev_bridge_checkpoint`, `jev_bridge_review`, and the opt-in default-only `jev_stage_task_input`.
-- Hooks: `pre_llm_call`, `pre_tool_call`, `post_tool_call`, `transform_tool_result`, and `on_kanban_worker_spawned`.
+- Tools (registration depends on profile and settings): `jev_bridge_checkpoint`, `jev_bridge_review`, `jev_stage_task_input`, `jev_sufficiency`, `jev_search_advice`, `jev_workload_split`, `request_goal_offer_initial`, `request_goal_bind`, `request_goal_propose_amendment`, `request_goal_revision`.
+- Hooks: `pre_llm_call`, `post_llm_call`, `pre_tool_call`, `post_tool_call`, `transform_tool_result`, and `on_kanban_worker_spawned`.
+
+Default scope checks allow at most three distinct classification attempts per identified session and turn, including failures. Without a turn ID, only action deduplication applies. This limit does not release active stops or cap provider fallback requests. Legacy worker classifications below 0.8 do not initiate a stop. Point-state and independent controls are unchanged. The optional news tools each permit one live evaluation per process, not per conversation.
 
 ## Provider and data flow
 
@@ -173,4 +175,4 @@ The point-state command uses pytest's importlib mode from the parent directory b
 
 ## Experimental status and sharing boundary
 
-This remains an experimental source candidate. Version 0.4.1 is the plugin manifest version; this patch creates no tag or release. The repository license is MIT; credential provisioning, provider policy, and production enablement remain separate decisions and are not implied by this repository.
+This remains an experimental source candidate. Version 0.6.1 is the plugin manifest version; this patch creates no tag or release. The repository license is MIT; credential provisioning, provider policy, and production enablement remain separate decisions and are not implied by this repository.

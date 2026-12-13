@@ -223,7 +223,7 @@ CONTROL_KINDS = {"provisional_stop", "release"}
 PROVISIONAL_STOP_BLOCK_MESSAGE = "BLOCKED: Jev provisional_stop is active; default readback is required before the next tool call."
 DEFAULT_SCOPE_SCHEMA_VERSION = 1
 DEFAULT_SCOPE_KIND = "default_scope_screen"
-DEFAULT_SCOPE_MAX_CALLS_PER_TRIGGER = MAX_CALLS_PER_RUN
+DEFAULT_SCOPE_MAX_CALLS_PER_TURN = MAX_CALLS_PER_RUN
 DEFAULT_SCOPE_BLOCK_MESSAGE = "BLOCKED: Jev default scope-drift stop is active; default readback is required before the next tool call."
 DEFAULT_SCOPE_IDENTITY_BLOCK_MESSAGE = "BLOCKED: Jev default scope-drift stop identity mismatch; matching default readback is required."
 DEFAULT_SCOPE_CONFIDENCE_THRESHOLD = 0.8
@@ -2514,6 +2514,8 @@ def _trigger_category(event: Mapping[str, Any], decision: Mapping[str, Any], pri
         repeated = any(
             row.get("task_id") == task_id and str(row.get("run_id")) == run_id
             and row.get("label") == "stalled" and row.get("event_key") != event_key
+            and type(row.get("confidence")) in (int, float)
+            and DEFAULT_SCOPE_CONFIDENCE_THRESHOLD <= row["confidence"] <= 1.0
             for row in prior_reviews
         )
         return "repeated_stall" if repeated else None
@@ -3150,17 +3152,26 @@ class DefaultScopeGuard:
         action_hash = _identity_hash(_json(action))
         session_hash = _identity_hash(session_identity)
         dedupe_key = f"{trigger_id}:{session_hash}:{action_hash}"
+        turn_hash = _identity_hash(turn_identity) if turn_identity else ""
         with self.store.interprocess_lock():
-            latest = self._latest_scope_rows(trigger_id)
-            existing = latest.get(dedupe_key)
+            # Keep action-specific trigger IDs for review/release. Count distinct
+            # reservations across actions in the same known host turn only.
+            attempts = set()
+            existing = None
+            for row in self.store.default_scopes():
+                if row.get("trigger_id") == trigger_id:
+                    if row.get("dedupe_key") == f"readback:{trigger_id}" and row.get("state") == "no_intervention":
+                        return None, False
+                    if row.get("dedupe_key") == dedupe_key:
+                        existing = row
+                if (turn_hash and row.get("kind") == DEFAULT_SCOPE_KIND
+                        and row.get("session_hash") == session_hash and row.get("turn_hash") == turn_hash
+                        and row.get("state") == "reserved" and row.get("request_counted") is True
+                        and isinstance(row.get("dedupe_key"), str)):
+                    attempts.add(row["dedupe_key"])
             if existing is not None:
                 return existing, False
-            attempts = {
-                row.get("dedupe_key")
-                for row in latest.values()
-                if row.get("state") in {"reserved", "candidate", "advisory", "fail_open", "identity_mismatch"}
-            }
-            if len(attempts) >= DEFAULT_SCOPE_MAX_CALLS_PER_TRIGGER:
+            if len(attempts) >= DEFAULT_SCOPE_MAX_CALLS_PER_TURN:
                 return {"state": "cap_reached", "dedupe_key": dedupe_key}, False
             record = {
                 "schema_version": DEFAULT_SCOPE_SCHEMA_VERSION,
@@ -3294,72 +3305,6 @@ class DefaultScopeGuard:
                 }
         return {"action": "block", "message": DEFAULT_SCOPE_BLOCK_MESSAGE}
 
-    def _process_point_state_default(
-        self,
-        reservation: Mapping[str, Any],
-        trigger: Mapping[str, Any],
-        action: Mapping[str, Any],
-        request_body: Mapping[str, Any],
-        decision: Mapping[str, Any],
-    ) -> dict[str, str] | None:
-        if self.point_state_policy is None:
-            raise JevRequestError("point_state_disabled")
-        point_decision = Consumer._point_decision_from_mapping(decision)
-        snapshot = _point_snapshot_from_request(request_body)
-        identity = PointIdentity.from_snapshot(
-            str(trigger.get("task_id", "")),
-            str(trigger.get("run_id", "")),
-            str(reservation.get("action_hash", "")),
-            snapshot,
-            contract_version=str(decision.get("contract_version", POINT_STATE_CONTRACT_VERSION)),
-        )
-        effect = self.point_state_policy.evaluate(
-            point_decision,
-            identity,
-            issue="default_scope",
-            milestone=str(trigger.get("checkpoint_id") or "current"),
-            snapshot=snapshot,
-        )
-        state = point_decision.state or "unknown"
-        metadata = {
-            "point_state": state,
-            "point_state_contract_version": identity.contract_version,
-            "point_state_snapshot_hash": identity.snapshot_hash,
-            "point_state_event_id": identity.event_id,
-            "point_state_accepted": point_decision.accepted,
-            "point_state_issue": point_decision.issue,
-            "point_state_action": effect.action,
-            "point_state_reason": effect.reason,
-            "guidance_only": effect.guidance_only,
-            "completion_allowed": effect.completion_allowed,
-        }
-        requires_readback = effect.action == "review" and state in {"scope_or_authorization_blocked", "acceptance_ready"}
-        if requires_readback:
-            self._append_outcome(
-                reservation,
-                state="candidate",
-                label="scope_drift",
-                reason=effect.reason,
-                confidence=point_decision.confidence,
-                guidance=_default_scope_confidence_guidance("scope_drift", point_decision.confidence),
-                metadata=metadata,
-            )
-            if self.consumer is not None:
-                with self.store.interprocess_lock():
-                    if trigger.get("scope") == "default_scope" and not any(row.get("trigger_id") == trigger.get("trigger_id") for row in self.store.triggers()):
-                        self.store.append_trigger(trigger)
-                    self.consumer._append_control_locked(trigger, "provisional_stop", source="default_scope", reason=effect.reason, scope="default")
-            return {"action": "block", "message": _default_scope_advisory_message(action, label="scope_drift", confidence=point_decision.confidence, reason=effect.reason)}
-        self._append_outcome(
-            reservation,
-            state="advisory",
-            label=state,
-            reason=effect.reason,
-            confidence=point_decision.confidence,
-            guidance=_default_scope_confidence_guidance(state, point_decision.confidence),
-            metadata=metadata,
-        )
-        return None
 
     def pre_tool_call(self, tool_name: str = "", args: Any = None, session_id: str = "", turn_id: str = "", **_: Any) -> dict[str, str] | None:
         if not self.enabled or tool_name == "jev_bridge_review":
@@ -3389,27 +3334,13 @@ class DefaultScopeGuard:
         # call from another session into a false identity mismatch.
         if self._pending_trigger() is not None:
             return None
-        trigger = None
-        contract: dict[str, Any] | None = None
-        if trigger is None:
-            contract = self._contract_for(session_identity, turn_identity)
-            if contract is None:
-                return None
-        elif self._released(str(trigger["trigger_id"])):
+        contract = self._contract_for(session_identity, turn_identity)
+        if contract is None:
             return None
-        active = _active_scope_control(self.store, trigger, scope="default") if trigger is not None else None
-        if trigger is not None and active is not None:
-            return self._block_for_existing_stop(trigger, session_identity)
-        binding = self._binding(str(trigger["trigger_id"])) if trigger is not None else None
-        if trigger is not None and binding is not None and binding.get("session_hash") != _identity_hash(session_identity):
-            return {"action": "block", "message": DEFAULT_SCOPE_IDENTITY_BLOCK_MESSAGE}
         action = _default_scope_action(tool_name, args)
         if action is None:
             return None
-        if contract is not None:
-            trigger = self._default_trigger(contract, action)
-            if self._released(str(trigger["trigger_id"])):
-                return None
+        trigger = self._default_trigger(contract, action)
         reservation, reserved = self._reserve(trigger, action, session_identity, turn_identity)
         if reservation is None or not reserved:
             if reservation and reservation.get("state") == "candidate":
@@ -3972,9 +3903,14 @@ class Consumer:
                     self._process_point_state_event(event, decision)
                     _lifecycle_log("delivered", "jev.worker.bridge", correlation_id, destination="bridge_review_and_ledger_store", status="persisted")
                     return True
-                if decision.get("label") not in LABELS or not isinstance(decision.get("confidence"), (int, float)):
+                if decision.get("label") not in LABELS:
                     raise JevRequestError("malformed_response")
-                category = _trigger_category(event, decision, prior_reviews)
+                confidence = _default_scope_confidence(decision.get("confidence"))
+                if confidence is None:
+                    raise JevRequestError("malformed_response")
+                # Legacy worker signals below the scope threshold remain observations.
+                category = (_trigger_category(event, decision, prior_reviews)
+                            if confidence >= DEFAULT_SCOPE_CONFIDENCE_THRESHOLD else None)
                 trigger = self._append_trigger(event, decision, category)
                 state = "triggered" if trigger is not None else "no_intervention_candidate" if category is None else "completed"
                 self.store.append_review({

@@ -81,6 +81,26 @@ def _readback(trigger: dict[str, Any], *, session_id: str, turn_id: str) -> dict
 
 
 class DefaultScopeGuardTests(unittest.TestCase):
+    def test_budget_is_shared_across_actions_not_turns_or_sessions(self):
+        calls = []
+        def advise(body):
+            calls.append(body)
+            return {"label": "insufficient_information", "confidence": 0.1}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for session, turn, tools, expected in (
+                ("s", "t", ["read_file", "read_file", "search_files", "terminal"], 3),
+                ("s", "t", ["web_extract"], 3),
+                ("s", "t2", ["web_extract"], 4),
+                ("other", "t", ["web_extract"], 5),
+            ):
+                guard = bridge.DefaultScopeGuard(FakeContext(root), bridge.BridgeStore(root), decision_fn=advise)
+                host = dict(session_id=session, turn_id=turn)
+                guard.pre_llm_call(**host, user_message="read existing settings", completion_conditions=["read only"])
+                for name in tools:
+                    self.assertIsNone(guard.pre_tool_call(name, {}, **host))
+                self.assertEqual(len(calls), expected)
+
     def _make(self, decision_fn):
         temporary = tempfile.TemporaryDirectory(prefix="jev-default-scope-")
         self.addCleanup(temporary.cleanup)

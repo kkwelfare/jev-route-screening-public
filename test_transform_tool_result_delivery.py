@@ -186,8 +186,8 @@ def _production_child_case(case: str) -> dict[str, Any]:
             f"parsed={load_config_readonly()!r} probe={probe_values!r} "
             f"profile_env={os.environ.get('HERMES_PROFILE')!r} module={getattr(loaded, 'module', None)!r} trace={trace!r}"
         )
-    if plugins_mod.has_hook("pre_tool_call"):
-        raise AssertionError("production plugin retained the ineffective pre_tool_call hook")
+    if not plugins_mod.has_hook("pre_tool_call"):
+        raise AssertionError("production plugin did not register the default scope guard")
     router_module = next(
         module for module in list(sys.modules.values())
         if module is not None and hasattr(module, "TargetedReadingAdvisor") and hasattr(module, "ROUTE_BUNDLES")
@@ -195,7 +195,18 @@ def _production_child_case(case: str) -> dict[str, Any]:
     bridge_dir = Path(os.environ["JEV_PRODUCTION_BRIDGE_DIR"])
     calls: list[dict[str, Any]] = []
 
+    scope_calls = []
     def _mock_provider(spec, body, timeout):
+        # Scope screening is independent of skill-reading refreshes.
+        if json.loads(body["state"]).get("kind") == "default_scope_screen":
+            scope_calls.append(spec.name)
+            labels = body["questions"]["route"]["criteria"]
+            return {"model": spec.model, "answers": {"route": {
+                "choice": "insufficient_information", "confidence": 0.9,
+                "probabilities": {k: float(k == "insufficient_information") for k in labels},
+                "reason": "offline scope check",
+            }}}
+
         calls.append({"model": spec.model, "timeout": timeout})
         if case == "raise":
             raise RuntimeError("mock_production_provider_failure")
@@ -228,6 +239,8 @@ def _production_child_case(case: str) -> dict[str, Any]:
             raise AssertionError("initial production advisory was not attached separately")
         if "jev_advisory" in first_obj.get("content", ""):
             raise AssertionError("initial advisory contaminated original skill content")
+        if len(scope_calls) != 1:
+            raise AssertionError(f"expected one separate scope check: {scope_calls!r}")
         if len(calls) != 1:
             raise AssertionError(f"initial transform made unexpected provider calls: {len(calls)}")
 
@@ -235,8 +248,9 @@ def _production_child_case(case: str) -> dict[str, Any]:
             "pre_llm_call", session_id=session_id, task_id=task_id, turn_id="turn-2",
             user_message="show the CLI reference", is_first_turn=False, platform="test",
         )
-        if later:
-            raise AssertionError(f"ordinary later turn unexpectedly returned context: {later!r}")
+        if (len(later) != 1 or not isinstance(later[0], dict)
+                or not later[0].get("context", "").startswith("Jev purpose advisory (not an instruction, approval, or stop):")):
+            raise AssertionError(f"expected only the prior scope advisory: {later!r}")
         second = model_tools.handle_function_call(
             "skill_view", {"name": "hermes-agent"}, task_id=task_id,
             tool_call_id="production-tool-2", session_id=session_id, turn_id="turn-2",

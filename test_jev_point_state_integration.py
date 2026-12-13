@@ -85,6 +85,20 @@ def _event(bridge, *, task_id="task-point", run_id="run-point", checkpoint_id="c
     return event
 
 
+@pytest.mark.parametrize("confidence,stop", [(0.1, False), (0.799, False), (0.8, True), (True, False), (1.1, False)])
+def test_legacy_worker_confidence(tmp_path, confidence, stop):
+    bridge = _load_plugin()._bridge
+    store = bridge.BridgeStore(tmp_path)
+    consumer = bridge.Consumer(SimpleNamespace(get_config=lambda key, default=None: default), store,
+        decision_fn=lambda _: {"label": "scope_drift", "confidence": confidence})
+    event = _event(bridge)
+    store.append_event(event)
+    assert consumer.process_pending()
+    assert bool(bridge._active_provisional_stop(store, event["task_id"], event["run_id"])) is stop
+    if confidence in (0.1, 0.799):
+        assert store.reviews()[-1]["state"] == "no_intervention_candidate"
+
+
 class ContextFactory:
     def __init__(self, plugin, bridge, PluginContext, PluginManifest, PluginManager, root: Path, *, point_state_enabled: bool, profile_name: str = "default", role: str = "consumer", manager_scope: Path | None = None):
         self.plugin = plugin
