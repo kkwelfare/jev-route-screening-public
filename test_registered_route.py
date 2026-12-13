@@ -24,7 +24,7 @@ class RegisteredRouteTests(unittest.TestCase):
             store = RequestGoalStore(Path(tmp) / "goals.jsonl")
             route = register_request_goal_route(ctx, store)
             self.assertEqual(set(ctx.tools), {
-                "request_goal_offer_initial", "request_goal_bind", "request_goal_propose_amendment"})
+                "request_goal_offer_initial", "request_goal_bind", "request_goal_propose_amendment", "request_goal_revision"})
             self.assertEqual(len(ctx.hooks["pre_llm_call"]), 1)
             self.assertEqual(len(ctx.hooks["post_llm_call"]), 1)
             host = ctx.hooks["pre_llm_call"][0]

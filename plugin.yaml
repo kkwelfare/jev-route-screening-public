@@ -11,6 +11,7 @@ provides_tools:
   - request_goal_offer_initial
   - request_goal_bind
   - request_goal_propose_amendment
+  - request_goal_revision
 provides_hooks:
   - pre_llm_call
   - post_llm_call

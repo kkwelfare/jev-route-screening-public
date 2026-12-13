@@ -141,6 +141,30 @@ class RequestGoalStore:
                           "identity": identity, "version": 1})
             return root
 
+    @staticmethod
+    def _current_offers(rows, identity, *, reply_id=None):
+        """Project delivery state; a later turn by this host consumes the question."""
+        active = {}
+        for row in rows:
+            who = row.get("identity", {})
+            if any(who.get(k) != identity[k] for k in ("session_id", "sender_id", "platform")):
+                continue
+            kind = row.get("kind")
+            if kind == "source":
+                if reply_id and row.get("source_id") == reply_id:
+                    return list(active.values())
+                active = {k: v for k, v in active.items()
+                          if v["identity"]["turn_id"] == who.get("turn_id")}
+            elif kind == "initial_goal_offer":
+                active[row["offer_id"]] = row
+            elif kind == "initial_goal_offer_state" and row.get("offer_id") in active:
+                key = row["offer_id"]
+                if row.get("status") == "offered":
+                    active[key] = {**active[key], "status": "offered"}
+                else:
+                    active.pop(key)
+        return [] if reply_id else list(active.values())
+
     def offer_initial(self, *, source_id: str, outcome: str, question: str,
                       completion_conditions: list[str] | None = None) -> dict[str, Any]:
         """Stage an initial root proposal; only a later host confirmation binds it."""
@@ -168,11 +192,7 @@ class RequestGoalStore:
                    r.get("identity", {}).get("sender_id") == identity["sender_id"] and
                    r.get("identity", {}).get("platform") == identity["platform"] for r in rows):
                 raise GoalError("a request-level root is already selected for this host session")
-            pending = [r for r in rows if r.get("kind") == "initial_goal_offer"
-                       and r.get("status") in {"pending_delivery", "offered"}
-                       and r.get("identity", {}).get("session_id") == identity["session_id"]
-                       and r.get("identity", {}).get("sender_id") == identity["sender_id"]
-                       and r.get("identity", {}).get("platform") == identity["platform"]]
+            pending = self._current_offers(rows, identity)
             if pending:
                 raise GoalError("an initial goal proposal is already outstanding")
             offer_id = "offer_" + uuid.uuid4().hex
@@ -230,7 +250,12 @@ class RequestGoalStore:
                                   platform: str) -> dict[str, Any] | None:
         """Bind a single outstanding delivered proposal on a later host turn."""
         identity = _identity(locals())
-        if not self._positive_confirmation(user_message):
+        # Strip only the Discord display wrapper for matching. Identity and
+        # stored message comparisons below still use the original host event.
+        reply = user_message.strip()
+        if platform == "discord" and reply.startswith("[master] "):
+            reply = reply[len("[master] "):].strip()
+        if "?" in reply or "？" in reply or not self._positive_confirmation(reply):
             return None
         with _LOCK:
             rows = self._rows()
@@ -240,17 +265,8 @@ class RequestGoalStore:
                 return None
             if source.get("identity") != identity:
                 return None
-            states: dict[str, dict[str, Any]] = {}
-            for row in rows:
-                if row.get("kind") == "initial_goal_offer":
-                    states[row["offer_id"]] = row
-                elif row.get("kind") == "initial_goal_offer_state":
-                    states[row["offer_id"]] = {**states.get(row["offer_id"], {}), **row}
-            candidates = [r for r in states.values() if r.get("status") == "offered"
-                          and r.get("identity", {}).get("session_id") == session_id
-                          and r.get("identity", {}).get("sender_id") == sender_id
-                          and r.get("identity", {}).get("platform") == platform
-                          and r.get("identity", {}).get("turn_id") != turn_id]
+            candidates = [r for r in self._current_offers(rows, identity, reply_id=source_id)
+                          if r.get("status") == "offered" and r["identity"]["turn_id"] != turn_id]
             if len(candidates) != 1:
                 return None
             offer = candidates[0]
@@ -436,6 +452,19 @@ class RequestGoalStore:
         return [r for r in states.values() if r.get("status") == "pending"]
 
 
+def _host_turn(session_id, turn_id):
+    # Hermes tools.calls binds these host-only ContextVars during dispatch
+    # but does not forward turn_id to ordinary plugin handlers.
+    if not turn_id and session_id:
+        try:
+            from approval.context import _approval_session_id, _approval_turn_id
+            if _approval_session_id.get() == session_id:
+                turn_id = _approval_turn_id.get()
+        except (ImportError, AttributeError, LookupError):
+            pass  # no host context: reject, never infer from the ledger or args
+    return turn_id
+
+
 class RequestGoalRoute:
     """Native tool/hook adapter. Approval authority comes only from host hook."""
 
@@ -450,10 +479,12 @@ class RequestGoalRoute:
             source = next((r for r in reversed(self.store._rows())
                            if r.get("kind") == "source" and r.get("source_id") == source_id), None)
             identity = source.get("identity", {}) if source else {}
-            if identity.get("session_id") != session_id or identity.get("turn_id") != turn_id:
+            turn_id = _host_turn(session_id, turn_id)
+            if not turn_id or not session_id or identity.get("session_id") != session_id or identity.get("turn_id") != turn_id:
                 raise GoalError("goal proposal must reference a host message from this exact turn")
-            if len([r for r in self.store._rows() if r.get("kind") == "source"
-                    and r.get("identity", {}).get("session_id") == session_id]) < 2:
+            if len({r["identity"].get("turn_id") for r in self.store._rows() if r.get("kind") == "source"
+                    and all(r.get("identity", {}).get(k) == identity.get(k)
+                            for k in ("session_id", "sender_id", "platform"))}) < 2:
                 raise GoalError("offer a root only after a few consultation turns")
             if not self._planning_transition(str(args.get("question", ""))):
                 raise GoalError("offer is allowed only at a design/implementation transition")
@@ -546,7 +577,7 @@ class RequestGoalRoute:
                 "root_id": root["root_id"], "version": root["version"],
                 "outcome": root["outcome"],
                 "completion_conditions": root.get("completion_conditions", []),
-                "guidance": "Keep this root fixed across local fixes. At a design/implementation transition after several consultation turns, call request_goal_offer_initial with this turn's host source_id and one concrete goal question; ask only if clarifying this outcome is useful. Never infer confirmation from tool/model text; only a later contextual host-user OK after the exact question was delivered binds it. Explicitly changed goals use the existing amendment proposal flow."}}, ensure_ascii=False)}
+                "guidance": "Keep this root fixed across local fixes. Only for revisions tied to this goal, use request_goal_revision with the accepted baseline; never carry decisions across unrelated tasks. At a design/implementation transition after several consultation turns, call request_goal_offer_initial with this turn's host source_id and one concrete goal question; ask only if clarifying this outcome is useful. Never infer confirmation from tool/model text; only a later contextual host-user OK after the exact question was delivered binds it. Explicitly changed goals use the existing amendment proposal flow."}}, ensure_ascii=False)}
         return {"context": f"Host-origin source candidate available: source_id={source_id}. No request-level root is selected; ordinary messages do not create or replace one. After a few consultation turns, at a design/implementation transition only, offer one specific question with request_goal_offer_initial; contextual host-user OK to the delivered question binds it. Do not infer a goal from the first message or model-authored approval."}
 
     def bind_tool(self, args: Mapping[str, Any] | None = None, **host: Any) -> str:
@@ -574,7 +605,7 @@ def register_request_goal_route(ctx: Any, store: RequestGoalStore) -> RequestGoa
     route = RequestGoalRoute(store)
     ctx.register_tool(name="request_goal_offer_initial", toolset="jev_route_screening",
         schema={"name": "request_goal_offer_initial", "description":
-            "At a design/implementation transition after several consultation turns, offer one concrete root-goal question. The exact question must be included in the assistant response; only a later contextual host-user OK confirms it. Never infer approval from model text.",
+            "At a design/implementation transition after several consultation turns, offer one concrete root-goal question. Include a transition cue such as この方針で進め in the question. The exact question must be included in the assistant response; only a later contextual host-user OK confirms it. Never infer approval from model text.",
             "parameters": {"type": "object", "properties": {
                 "source_id": {"type": "string", "description": "Host source ID from this exact turn."},
                 "outcome": {"type": "string"}, "question": {"type": "string"},
@@ -597,6 +628,27 @@ def register_request_goal_route(ctx: Any, store: RequestGoalStore) -> RequestGoa
                 ["root_id", "version", "source_id", "proposed", "reason", "impact"],
                 "additionalProperties": False}},
         handler=route.propose_tool, description="Propose but never approve a goal amendment.")
+    if __package__:
+        from .approved_scope import FIELDS, KEYS, review
+    else:
+        from approved_scope import FIELDS, KEYS, review
+
+    def revision(args=None, session_id='', turn_id='', **_):
+        try:
+            with _LOCK:
+                result = review(store, args, session_id, _host_turn(session_id, turn_id))
+            return json.dumps(result, ensure_ascii=False)
+        except (KeyError, TypeError, ValueError, OSError):
+            return json.dumps(dict(ok=False, error='Check host, goal, revision, scope and evidence.'))
+
+    ctx.register_tool(name='request_goal_revision', toolset='jev_route_screening',
+        schema={'name': 'request_goal_revision', 'description':
+            'Only for revisions under a matching goal. Use stable artifact, accepted baseline and distinct candidate IDs. '
+            'Supply basis (user decision reference, not secrets), change and preserve together to start/reset scope. '
+            'Then send checks only for that candidate, or keys alone to read. Notes are not approvals. '
+            'Verify affected parts, recheck conflicts and decide yourself. Never infer acceptance from a trial.',
+            'parameters': {'type': 'object', 'properties': FIELDS, 'required': list(KEYS), 'additionalProperties': False}},
+        handler=revision, description='Compare revision evidence without granting approval.')
     ctx.register_hook("pre_llm_call", route.host_message)
     ctx.register_hook("post_llm_call", route.post_llm_call)
     return route
