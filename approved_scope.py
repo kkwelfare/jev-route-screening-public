@@ -3,8 +3,10 @@ import json
 
 if __package__:
     from .verification_state import compare
+    from . import decision_context, decision_feedback
 else:
     from verification_state import compare
+    import decision_context, decision_feedback
 
 KEYS = ('root_id', 'version', 'artifact', 'baseline', 'candidate')
 FIELDS = {k: {'type': 'string', 'minLength': 1, 'maxLength': 160} for k in KEYS}
@@ -16,6 +18,15 @@ FIELDS['checks'] = {'type': 'array', 'maxItems': 32, 'items': {
     'type': 'object', 'additionalProperties': False, 'required': ['part', 'result', 'evidence'],
     'properties': {'part': FIELDS['artifact'], 'result': {'type': 'string', 'enum': ['pass', 'fail', 'unknown']},
                    'evidence': {'type': 'string', 'maxLength': 480}}}}
+
+
+FIELDS['checks']['items']['properties'].update(
+    method=FIELDS['artifact'], limits=FIELDS['artifact'], reason=FIELDS['artifact'],
+    replaces={'type': 'array', 'minItems': 1, 'maxItems': 8, 'items': FIELDS['artifact']})
+FIELDS['feedback'] = {'type': 'object', 'additionalProperties': False,
+    'required': ['part', 'decision', 'observed', 'cause'], 'properties': {
+        'part': FIELDS['artifact'], 'decision': FIELDS['artifact'], 'observed': FIELDS['artifact'],
+        'cause': {'type': 'string', 'enum': list(decision_feedback.CAUSES)}}}
 
 
 def text(value, size=160):
@@ -42,10 +53,21 @@ def review(store, data, session, turn):
     extra = {k: data[k] for k in data if k not in KEYS}
     if 'checks' in extra and (not isinstance(extra['checks'], list) or not extra['checks']):
         raise ValueError
-    result = compare([x['note'] for x in notes] + ([extra] if extra else []))
-    if extra and (not notes or notes[-1]['note'] != extra):
+    if 'feedback' in extra and len(extra) != 1:
+        raise ValueError
+    append = bool(extra and (not notes or notes[-1]['note'] != extra))
+    result = compare([x['note'] for x in notes] + ([extra] if append else []), key)
+    if 'feedback' in extra:
+        decision_feedback.validate(extra['feedback'], result)
+    if append:
         row = dict(kind='revision_note', identity=owners[0], key=key, note=extra)
+        if 'feedback' in extra:
+            row['observations'] = result['active_ids'][extra['feedback']['part']]
         if len(json.dumps(row, ensure_ascii=False).encode()) > 8192:
             raise ValueError
         store._append(row)
-    return dict(ok=True, advisory_only=True, key=key, **result)
+        rows.append(row)
+    result = dict(ok=True, advisory_only=True, key=key, **result)
+    result['reminders'] = decision_feedback.hints(rows, owners[0], key, result)
+    result['decision_context'] = decision_context.summary(result)
+    return result

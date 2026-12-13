@@ -559,7 +559,8 @@ class RequestGoalRoute:
                 "outcome": root["outcome"],
                 "completion_conditions": root.get("completion_conditions", [])}}, ensure_ascii=False)}
         pending = []
-        for row in self.store._rows():
+        host_rows = self.store._rows()
+        for row in host_rows:
             if row.get("kind") == "proposal" and row.get("status") == "pending":
                 pending.append(row)
         for proposal in reversed(pending):
@@ -573,7 +574,17 @@ class RequestGoalRoute:
         root = self.store.select_for_host(session_id=session_id, turn_id=turn_id,
             sender_id=sender_id, platform=platform)
         if root:
-            return {"context": json.dumps({"request_goal": {
+            revision_info = {}
+            try:
+                if __package__:
+                    from .decision_context import for_message
+                else:
+                    from decision_context import for_message
+                owner = dict(session_id=session_id, turn_id=turn_id, sender_id=sender_id, platform=platform)
+                revision_info = for_message(self.store, root, owner, user_message, host_rows)
+            except Exception:
+                _LOG.warning('Revision context unavailable; keeping host goal only')
+            return {"context": json.dumps({**revision_info, "request_goal": {
                 "root_id": root["root_id"], "version": root["version"],
                 "outcome": root["outcome"],
                 "completion_conditions": root.get("completion_conditions", []),
@@ -645,7 +656,7 @@ def register_request_goal_route(ctx: Any, store: RequestGoalStore) -> RequestGoa
         schema={'name': 'request_goal_revision', 'description':
             'Only for revisions under a matching goal. Use stable artifact, accepted baseline and distinct candidate IDs. '
             'Supply basis (user decision reference, not secrets), change and preserve together to start/reset scope. '
-            'Then send checks only for that candidate, or keys alone to read. Notes are not approvals. '
+            'Then send checks with method, evidence and limits, or keys alone to read. To correct prior evidence supply its same-part IDs in replaces with method and reason. Only after a verified discrepancy send feedback separately with decision, observed and cause; never infer user approval. Notes are not approvals. '
             'Verify affected parts, recheck conflicts and decide yourself. Never infer acceptance from a trial.',
             'parameters': {'type': 'object', 'properties': FIELDS, 'required': list(KEYS), 'additionalProperties': False}},
         handler=revision, description='Compare revision evidence without granting approval.')
